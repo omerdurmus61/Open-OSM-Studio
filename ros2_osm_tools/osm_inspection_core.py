@@ -34,6 +34,17 @@ def get_tag_value(element, key, default=None):
     return get_tag_map(element).get(key, default)
 
 
+def set_tag_value(element, key, value):
+    for tag in element.findall("tag"):
+        if tag.attrib.get("k") == key:
+            tag.set("v", str(value))
+            return
+
+    tag = ET.SubElement(element, "tag")
+    tag.set("k", key)
+    tag.set("v", str(value))
+
+
 def parse_speed_to_kmh(speed_text):
     if not speed_text:
         return None
@@ -378,8 +389,219 @@ def run_autoware_map_validator(osm_path):
 def inspect_osm(osm_path):
     analysis = analyze_osm(osm_path)
     autoware_validation = run_autoware_map_validator(osm_path)
+    regulatory_id_edit_model = build_regulatory_id_edit_model(osm_path)
 
     return {
         "analysis": analysis,
         "autoware_validation": autoware_validation,
+        "regulatory_id_edit_model": regulatory_id_edit_model,
+    }
+
+
+def get_elements_by_type(root):
+    return {
+        "node": {
+            element.attrib["id"]: element
+            for element in root.findall("node")
+            if "id" in element.attrib
+        },
+        "way": {
+            element.attrib["id"]: element
+            for element in root.findall("way")
+            if "id" in element.attrib
+        },
+        "relation": {
+            element.attrib["id"]: element
+            for element in root.findall("relation")
+            if "id" in element.attrib
+        },
+    }
+
+
+def build_regulatory_id_edit_model(osm_path):
+    osm_path = Path(osm_path)
+    if not osm_path.is_file():
+        raise FileNotFoundError(f"OSM file not found: {osm_path}")
+
+    root = ET.parse(osm_path).getroot()
+    elements_by_type = get_elements_by_type(root)
+    regulatory_entries = []
+
+    for relation in root.findall("relation"):
+        relation_tags = get_tag_map(relation)
+        if relation_tags.get("type") != "regulatory_element":
+            continue
+
+        subtype = relation_tags.get("subtype", "regulatory_element")
+        members = []
+        for member in relation.findall("member"):
+            member_type = member.attrib.get("type", "")
+            member_ref = member.attrib.get("ref", "")
+            target = elements_by_type.get(member_type, {}).get(member_ref)
+            target_tags = get_tag_map(target) if target is not None else {}
+            editable_tags = []
+            for key, value in sorted(target_tags.items()):
+                if key.endswith("_id"):
+                    editable_tags.append({"key": key, "value": value})
+
+            members.append(
+                {
+                    "member_type": member_type,
+                    "member_role": member.attrib.get("role", ""),
+                    "original_ref": member_ref,
+                    "current_ref": member_ref,
+                    "target_exists": target is not None,
+                    "target_tag_summary": dict(sorted(target_tags.items())),
+                    "editable_tags": editable_tags,
+                }
+            )
+
+        regulatory_entries.append(
+            {
+                "label": f"{subtype} ({relation.attrib.get('id', 'unknown')})",
+                "subtype": subtype,
+                "original_relation_id": relation.attrib.get("id", ""),
+                "current_relation_id": relation.attrib.get("id", ""),
+                "relation_tags": dict(sorted(relation_tags.items())),
+                "members": members,
+            }
+        )
+
+    regulatory_entries.sort(
+        key=lambda entry: (entry["subtype"], int(entry["original_relation_id"]))
+    )
+
+    return {
+        "osm_path": str(osm_path),
+        "regulatory_entries": regulatory_entries,
+    }
+
+
+def _collect_id_change_maps(regulatory_entries):
+    id_changes = {"node": {}, "way": {}, "relation": {}}
+    seen_targets = {"node": {}, "way": {}, "relation": {}}
+
+    for entry in regulatory_entries:
+        original_relation_id = entry["original_relation_id"]
+        current_relation_id = entry["current_relation_id"]
+        if current_relation_id != original_relation_id:
+            if current_relation_id in seen_targets["relation"]:
+                raise ValueError(
+                    "Duplicate target relation ID requested: "
+                    f"{current_relation_id} for both "
+                    f"{seen_targets['relation'][current_relation_id]} and "
+                    f"{original_relation_id}"
+                )
+            seen_targets["relation"][current_relation_id] = original_relation_id
+            id_changes["relation"][original_relation_id] = current_relation_id
+
+        for member in entry["members"]:
+            member_type = member["member_type"]
+            if member_type not in id_changes:
+                continue
+            original_ref = member["original_ref"]
+            current_ref = member["current_ref"]
+            if current_ref != original_ref:
+                if current_ref in seen_targets[member_type]:
+                    raise ValueError(
+                        f"Duplicate target {member_type} ID requested: {current_ref}"
+                    )
+                seen_targets[member_type][current_ref] = original_ref
+                id_changes[member_type][original_ref] = current_ref
+
+    return id_changes
+
+
+def _validate_requested_ids_exist(elements_by_type, id_changes):
+    for element_type, mapping in id_changes.items():
+        for original_id in mapping:
+            if original_id not in elements_by_type[element_type]:
+                raise ValueError(
+                    f"Cannot edit missing {element_type} ID {original_id}."
+                )
+
+
+def _validate_no_collisions(elements_by_type, id_changes):
+    for element_type, mapping in id_changes.items():
+        existing_ids = set(elements_by_type[element_type].keys())
+        source_ids = set(mapping.keys())
+        target_ids = set(mapping.values())
+        collisions = sorted((target_ids & existing_ids) - source_ids, key=int)
+        if collisions:
+            raise ValueError(
+                f"Target {element_type} IDs already exist and would collide: "
+                f"{', '.join(collisions[:10])}"
+            )
+
+
+def _apply_element_id_changes(root, id_changes):
+    for element in root:
+        if element.tag in id_changes and "id" in element.attrib:
+            original_id = element.attrib["id"]
+            if original_id in id_changes[element.tag]:
+                element.attrib["id"] = id_changes[element.tag][original_id]
+
+    for way in root.findall("way"):
+        for nd in way.findall("nd"):
+            original_ref = nd.attrib.get("ref", "")
+            if original_ref in id_changes["node"]:
+                nd.attrib["ref"] = id_changes["node"][original_ref]
+
+    for relation in root.findall("relation"):
+        for member in relation.findall("member"):
+            member_type = member.attrib.get("type", "")
+            original_ref = member.attrib.get("ref", "")
+            if member_type in id_changes and original_ref in id_changes[member_type]:
+                member.attrib["ref"] = id_changes[member_type][original_ref]
+
+
+def _apply_tag_updates(root, regulatory_entries, id_changes):
+    resolved_elements = get_elements_by_type(root)
+    for entry in regulatory_entries:
+        for member in entry["members"]:
+            member_type = member["member_type"]
+            original_ref = member["original_ref"]
+            current_ref = id_changes.get(member_type, {}).get(original_ref, original_ref)
+            target = resolved_elements.get(member_type, {}).get(current_ref)
+            if target is None:
+                continue
+
+            for editable_tag in member["editable_tags"]:
+                set_tag_value(target, editable_tag["key"], editable_tag["value"])
+
+
+def export_osm_with_regulatory_id_changes(input_osm, output_osm, regulatory_entries):
+    input_osm = Path(input_osm)
+    output_osm = Path(output_osm)
+
+    if not input_osm.is_file():
+        raise FileNotFoundError(f"Input OSM file not found: {input_osm}")
+
+    tree = ET.parse(input_osm)
+    root = tree.getroot()
+    elements_by_type = get_elements_by_type(root)
+    id_changes = _collect_id_change_maps(regulatory_entries)
+
+    _validate_requested_ids_exist(elements_by_type, id_changes)
+    _validate_no_collisions(elements_by_type, id_changes)
+    _apply_element_id_changes(root, id_changes)
+    _apply_tag_updates(root, regulatory_entries, id_changes)
+
+    try:
+        ET.indent(tree, space="  ", level=0)
+    except AttributeError:
+        pass
+
+    output_osm.parent.mkdir(parents=True, exist_ok=True)
+    tree.write(output_osm, encoding="UTF-8", xml_declaration=True)
+
+    changed_counts = {
+        element_type: len(mapping)
+        for element_type, mapping in id_changes.items()
+    }
+
+    return {
+        "input_osm": str(input_osm),
+        "output_osm": str(output_osm),
+        "changed_counts": changed_counts,
     }

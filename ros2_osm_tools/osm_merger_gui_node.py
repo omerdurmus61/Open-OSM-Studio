@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import copy
 import math
 import sys
 import traceback
@@ -11,6 +12,7 @@ from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
     QFileDialog,
+    QFormLayout,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -32,7 +34,10 @@ import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
 
-from ros2_osm_tools.osm_inspection_core import inspect_osm
+from ros2_osm_tools.osm_inspection_core import (
+    export_osm_with_regulatory_id_changes,
+    inspect_osm,
+)
 from ros2_osm_tools.osm_merge_core import merge_osm
 from ros2_osm_tools.osm_transformation_core import (
     DEFAULT_TRANSFORMATION_MATRIX,
@@ -114,6 +119,28 @@ class OsmInspectionWorker(QThread):
     def run(self):
         try:
             result = inspect_osm(self.input_osm)
+            self.finished_success.emit(result)
+        except Exception:
+            self.finished_error.emit(traceback.format_exc())
+
+
+class RegulatoryExportWorker(QThread):
+    finished_success = pyqtSignal(dict)
+    finished_error = pyqtSignal(str)
+
+    def __init__(self, input_osm, output_osm, regulatory_entries):
+        super().__init__()
+        self.input_osm = input_osm
+        self.output_osm = output_osm
+        self.regulatory_entries = regulatory_entries
+
+    def run(self):
+        try:
+            result = export_osm_with_regulatory_id_changes(
+                input_osm=self.input_osm,
+                output_osm=self.output_osm,
+                regulatory_entries=self.regulatory_entries,
+            )
             self.finished_success.emit(result)
         except Exception:
             self.finished_error.emit(traceback.format_exc())
@@ -500,6 +527,26 @@ class OsmMergerGui(QWidget):
 
         self.current_regulatory_elements = []
         self.current_autoware_issues = []
+        self.current_regulatory_id_edit_model = None
+        self.current_regulatory_id_entries = []
+        self.current_regulatory_editor_row_widgets = []
+
+        self.regulatory_editor_list = QListWidget()
+        self.regulatory_editor_relation_id_input = QLineEdit()
+        self.regulatory_editor_subtype_label = QLabel("No selection")
+        self.regulatory_editor_tags_box = QTextEdit()
+        self.regulatory_editor_tags_box.setReadOnly(True)
+        self.regulatory_editor_member_container = QWidget()
+        self.regulatory_editor_member_layout = QVBoxLayout()
+        self.regulatory_editor_member_layout.setContentsMargins(0, 0, 0, 0)
+        self.regulatory_editor_member_container.setLayout(
+            self.regulatory_editor_member_layout
+        )
+        self.regulatory_editor_output_path = QLineEdit()
+        self.regulatory_editor_output_browse_button = QPushButton("Browse")
+        self.regulatory_editor_save_button = QPushButton("Save Draft Changes")
+        self.regulatory_editor_reset_button = QPushButton("Reset Selected")
+        self.regulatory_editor_export_button = QPushButton("Export Edited OSM")
 
     def init_ui(self):
         main_layout = QVBoxLayout()
@@ -766,6 +813,55 @@ class OsmMergerGui(QWidget):
         regulations_layout.addWidget(regulations_splitter)
         regulations_tab.setLayout(regulations_layout)
 
+        regulatory_editor_tab = QWidget()
+        regulatory_editor_layout = QVBoxLayout()
+        regulatory_editor_splitter = QSplitter(Qt.Horizontal)
+
+        regulatory_editor_splitter.addWidget(self.regulatory_editor_list)
+
+        editor_detail_widget = QWidget()
+        editor_detail_layout = QVBoxLayout()
+
+        relation_group = QGroupBox("Selected Regulatory Element")
+        relation_layout = QFormLayout()
+        relation_layout.addRow("Subtype:", self.regulatory_editor_subtype_label)
+        relation_layout.addRow("Relation ID:", self.regulatory_editor_relation_id_input)
+        relation_group.setLayout(relation_layout)
+
+        tags_group = QGroupBox("Relation Tags")
+        tags_layout = QVBoxLayout()
+        tags_layout.addWidget(self.regulatory_editor_tags_box)
+        tags_group.setLayout(tags_layout)
+
+        members_group = QGroupBox("Linked Objects")
+        members_group_layout = QVBoxLayout()
+        members_group_layout.addWidget(self.regulatory_editor_member_container)
+        members_group.setLayout(members_group_layout)
+
+        export_group = QGroupBox("Export")
+        export_layout = QGridLayout()
+        export_layout.addWidget(QLabel("Output OSM:"), 0, 0)
+        export_layout.addWidget(self.regulatory_editor_output_path, 0, 1)
+        export_layout.addWidget(self.regulatory_editor_output_browse_button, 0, 2)
+        export_group.setLayout(export_layout)
+
+        editor_button_layout = QHBoxLayout()
+        editor_button_layout.addWidget(self.regulatory_editor_save_button)
+        editor_button_layout.addWidget(self.regulatory_editor_reset_button)
+        editor_button_layout.addStretch()
+        editor_button_layout.addWidget(self.regulatory_editor_export_button)
+
+        editor_detail_layout.addWidget(relation_group)
+        editor_detail_layout.addWidget(tags_group)
+        editor_detail_layout.addWidget(members_group)
+        editor_detail_layout.addWidget(export_group)
+        editor_detail_layout.addLayout(editor_button_layout)
+        editor_detail_widget.setLayout(editor_detail_layout)
+
+        regulatory_editor_splitter.addWidget(editor_detail_widget)
+        regulatory_editor_layout.addWidget(regulatory_editor_splitter)
+        regulatory_editor_tab.setLayout(regulatory_editor_layout)
+
         autoware_tab = QWidget()
         autoware_layout = QVBoxLayout()
         autoware_top_splitter = QSplitter(Qt.Horizontal)
@@ -791,6 +887,7 @@ class OsmMergerGui(QWidget):
         inspector_tabs = QTabWidget()
         inspector_tabs.addTab(overview_tab, "Overview")
         inspector_tabs.addTab(regulations_tab, "Traffic Regulations")
+        inspector_tabs.addTab(regulatory_editor_tab, "Regulatory ID Editor")
         inspector_tabs.addTab(autoware_tab, "Autoware Issues")
 
         button_layout = QHBoxLayout()
@@ -828,6 +925,21 @@ class OsmMergerGui(QWidget):
         self.zoom_slider.valueChanged.connect(self.update_3d_view_angles)
         self.map_3d_view.view_changed.connect(self.sync_3d_controls_from_view)
         self.regulation_list.currentRowChanged.connect(self.on_regulation_selected)
+        self.regulatory_editor_list.currentRowChanged.connect(
+            self.on_regulatory_editor_selected
+        )
+        self.regulatory_editor_output_browse_button.clicked.connect(
+            self.select_regulatory_editor_output_file
+        )
+        self.regulatory_editor_save_button.clicked.connect(
+            self.save_current_regulatory_editor_entry
+        )
+        self.regulatory_editor_reset_button.clicked.connect(
+            self.reset_current_regulatory_editor_entry
+        )
+        self.regulatory_editor_export_button.clicked.connect(
+            self.export_regulatory_editor_changes
+        )
         self.autoware_issue_list.currentRowChanged.connect(self.on_autoware_issue_selected)
 
         self.clear_button.clicked.connect(self.log_box.clear)
@@ -916,6 +1028,16 @@ class OsmMergerGui(QWidget):
     def ensure_osm_extension(self, path_text):
         return path_text if path_text.lower().endswith(".osm") else f"{path_text}.osm"
 
+    def select_regulatory_editor_output_file(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Select Export Output OSM File",
+            "",
+            "OSM Files (*.osm);;All Files (*)",
+        )
+        if path:
+            self.regulatory_editor_output_path.setText(self.ensure_osm_extension(path))
+
     def format_matrix_for_text(self, matrix):
         return "\n".join(" ".join(f"{value:.12f}" for value in row) for row in matrix)
 
@@ -989,6 +1111,14 @@ class OsmMergerGui(QWidget):
         input_path = Path(input_path_text)
         output_name = f"transformed_{input_path.stem}.osm"
         self.transform_output_osm.setText(str(input_path.parent / output_name))
+
+    def auto_set_regulatory_editor_output_path(self, input_osm_path):
+        if self.regulatory_editor_output_path.text().strip():
+            return
+
+        input_path = Path(input_osm_path)
+        output_name = f"{input_path.stem}_regulatory_ids.osm"
+        self.regulatory_editor_output_path.setText(str(input_path.parent / output_name))
 
     def on_auto_offset_changed(self, state):
         auto_enabled = state == Qt.Checked
@@ -1090,7 +1220,16 @@ class OsmMergerGui(QWidget):
             self.inspect_button,
             self.yaw_slider,
             self.pitch_slider,
+            self.zoom_slider,
             self.regulation_list,
+            self.regulatory_editor_list,
+            self.regulatory_editor_relation_id_input,
+            self.regulatory_editor_member_container,
+            self.regulatory_editor_output_path,
+            self.regulatory_editor_output_browse_button,
+            self.regulatory_editor_save_button,
+            self.regulatory_editor_reset_button,
+            self.regulatory_editor_export_button,
             self.autoware_issue_list,
         ]
 
@@ -1198,8 +1337,18 @@ class OsmMergerGui(QWidget):
         self.log(f"Base counts: {result['base_counts']}", channel="merge")
         self.log(f"Added counts: {result['add_counts']}", channel="merge")
         self.log(f"Merged counts: {result['merged_counts']}", channel="merge")
+        self.log(
+            f"Base map unchanged: {result.get('base_map_unchanged', False)}",
+            channel="merge",
+        )
+        self.log(
+            "Rewritten semantic tags: "
+            f"{len(result.get('rewritten_semantic_tags', []))}",
+            channel="merge",
+        )
         self.log("Duplicate IDs: none", channel="merge")
         self.log("Missing references: none", channel="merge")
+        self.log("Semantic references: valid", channel="merge")
         self.log("-" * 70, channel="merge")
         QMessageBox.information(self, "Success", "OSM files were merged successfully.")
 
@@ -1258,8 +1407,13 @@ class OsmMergerGui(QWidget):
 
         analysis = result["analysis"]
         autoware_validation = result["autoware_validation"]
+        regulatory_id_edit_model = result["regulatory_id_edit_model"]
 
-        self.populate_inspection_views(analysis, autoware_validation)
+        self.populate_inspection_views(
+            analysis,
+            autoware_validation,
+            regulatory_id_edit_model,
+        )
 
         self.log("OSM inspection completed successfully.")
         self.log(
@@ -1293,9 +1447,18 @@ class OsmMergerGui(QWidget):
             "An error occurred while inspecting the OSM file.\n\nCheck the log for details.",
         )
 
-    def populate_inspection_views(self, analysis, autoware_validation):
+    def populate_inspection_views(
+        self,
+        analysis,
+        autoware_validation,
+        regulatory_id_edit_model,
+    ):
         self.current_regulatory_elements = analysis["regulatory_elements"]
         self.current_autoware_issues = autoware_validation["issues"]
+        self.current_regulatory_id_edit_model = regulatory_id_edit_model
+        self.current_regulatory_id_entries = copy.deepcopy(
+            regulatory_id_edit_model["regulatory_entries"]
+        )
 
         self.summary_box.setPlainText(self.build_summary_text(analysis["summary"]))
         self.feature_box.setPlainText(self.build_feature_text(analysis))
@@ -1304,6 +1467,7 @@ class OsmMergerGui(QWidget):
         self.update_3d_view_angles()
 
         self.populate_regulation_list()
+        self.populate_regulatory_editor()
         self.populate_autoware_issues(autoware_validation)
 
     def build_summary_text(self, summary):
@@ -1393,6 +1557,227 @@ class OsmMergerGui(QWidget):
 
         if self.current_regulatory_elements:
             self.regulation_list.setCurrentRow(0)
+
+    def populate_regulatory_editor(self):
+        self.regulatory_editor_list.clear()
+        self.clear_regulatory_editor_details()
+
+        if not self.current_regulatory_id_edit_model:
+            return
+
+        self.auto_set_regulatory_editor_output_path(
+            self.current_regulatory_id_edit_model["osm_path"]
+        )
+
+        for entry in self.current_regulatory_id_entries:
+            changed_marker = ""
+            if entry["current_relation_id"] != entry["original_relation_id"]:
+                changed_marker = " *"
+            self.regulatory_editor_list.addItem(
+                f"{entry['subtype']} | {entry['current_relation_id']}{changed_marker}"
+            )
+
+        if self.current_regulatory_id_entries:
+            self.regulatory_editor_list.setCurrentRow(0)
+
+    def clear_layout(self, layout):
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            child_layout = item.layout()
+            if widget is not None:
+                widget.deleteLater()
+            elif child_layout is not None:
+                self.clear_layout(child_layout)
+
+    def clear_regulatory_editor_details(self):
+        self.regulatory_editor_subtype_label.setText("No selection")
+        self.regulatory_editor_relation_id_input.clear()
+        self.regulatory_editor_tags_box.clear()
+        self.clear_layout(self.regulatory_editor_member_layout)
+        self.current_regulatory_editor_row_widgets = []
+
+    def build_tag_summary_text(self, tags):
+        if not tags:
+            return "No tags."
+        return "\n".join(f"{key}: {value}" for key, value in sorted(tags.items()))
+
+    def on_regulatory_editor_selected(self, row_index):
+        self.clear_regulatory_editor_details()
+        if row_index < 0 or row_index >= len(self.current_regulatory_id_entries):
+            return
+
+        entry = self.current_regulatory_id_entries[row_index]
+        self.regulatory_editor_subtype_label.setText(entry["subtype"])
+        self.regulatory_editor_relation_id_input.setText(entry["current_relation_id"])
+        self.regulatory_editor_tags_box.setPlainText(
+            self.build_tag_summary_text(entry["relation_tags"])
+        )
+
+        self.current_regulatory_editor_row_widgets = []
+        for member in entry["members"]:
+            member_group = QGroupBox(
+                f"{member['member_role'] or 'member'} | {member['member_type']}"
+            )
+            member_layout = QFormLayout()
+            member_id_input = QLineEdit(member["current_ref"])
+            member_layout.addRow("Object ID:", member_id_input)
+            member_layout.addRow(
+                "Target Status:",
+                QLabel("Found" if member["target_exists"] else "Missing"),
+            )
+
+            tag_inputs = {}
+            for editable_tag in member["editable_tags"]:
+                tag_input = QLineEdit(editable_tag["value"])
+                member_layout.addRow(f"{editable_tag['key']}:", tag_input)
+                tag_inputs[editable_tag["key"]] = tag_input
+
+            summary_box = QTextEdit()
+            summary_box.setReadOnly(True)
+            summary_box.setMaximumHeight(100)
+            summary_box.setPlainText(
+                self.build_tag_summary_text(member["target_tag_summary"])
+            )
+            member_layout.addRow("Tags:", summary_box)
+
+            member_group.setLayout(member_layout)
+            self.regulatory_editor_member_layout.addWidget(member_group)
+            self.current_regulatory_editor_row_widgets.append(
+                {
+                    "member_id_input": member_id_input,
+                    "tag_inputs": tag_inputs,
+                }
+            )
+
+        self.regulatory_editor_member_layout.addStretch()
+
+    def save_current_regulatory_editor_entry(self):
+        row_index = self.regulatory_editor_list.currentRow()
+        if row_index < 0 or row_index >= len(self.current_regulatory_id_entries):
+            return True
+
+        entry = self.current_regulatory_id_entries[row_index]
+        new_relation_id = self.regulatory_editor_relation_id_input.text().strip()
+        if not new_relation_id:
+            QMessageBox.warning(self, "Input Error", "Relation ID cannot be empty.")
+            return False
+
+        entry["current_relation_id"] = new_relation_id
+
+        for member, widget_data in zip(
+            entry["members"], self.current_regulatory_editor_row_widgets
+        ):
+            new_member_id = widget_data["member_id_input"].text().strip()
+            if not new_member_id:
+                QMessageBox.warning(
+                    self,
+                    "Input Error",
+                    "Linked object ID cannot be empty.",
+                )
+                return False
+            member["current_ref"] = new_member_id
+            for editable_tag in member["editable_tags"]:
+                editable_tag["value"] = widget_data["tag_inputs"][
+                    editable_tag["key"]
+                ].text().strip()
+
+        changed_marker = ""
+        if entry["current_relation_id"] != entry["original_relation_id"]:
+            changed_marker = " *"
+        self.regulatory_editor_list.item(row_index).setText(
+            f"{entry['subtype']} | {entry['current_relation_id']}{changed_marker}"
+        )
+        self.log(
+            f"Saved draft changes for regulatory element {entry['original_relation_id']}."
+        )
+        return True
+
+    def reset_current_regulatory_editor_entry(self):
+        row_index = self.regulatory_editor_list.currentRow()
+        if row_index < 0 or row_index >= len(self.current_regulatory_id_entries):
+            return
+
+        original_entry = self.current_regulatory_id_edit_model["regulatory_entries"][
+            row_index
+        ]
+        self.current_regulatory_id_entries[row_index] = copy.deepcopy(original_entry)
+        self.regulatory_editor_list.item(row_index).setText(
+            f"{original_entry['subtype']} | {original_entry['current_relation_id']}"
+        )
+        self.on_regulatory_editor_selected(row_index)
+        self.log(
+            f"Reset draft changes for regulatory element {original_entry['original_relation_id']}."
+        )
+
+    def export_regulatory_editor_changes(self):
+        if not self.current_regulatory_id_edit_model:
+            QMessageBox.warning(
+                self,
+                "No Data",
+                "Inspect an OSM file before exporting regulatory ID changes.",
+            )
+            return
+
+        if not self.save_current_regulatory_editor_entry():
+            return
+
+        output_osm = self.ensure_osm_extension(
+            self.regulatory_editor_output_path.text().strip()
+        )
+        if not output_osm:
+            QMessageBox.warning(
+                self,
+                "Input Error",
+                "Output OSM file is not selected.",
+            )
+            return
+
+        self.regulatory_editor_output_path.setText(output_osm)
+        self.current_operation = "regulatory_export"
+        self.log("Starting regulatory ID export...")
+        self.log(f"Input OSM: {self.current_regulatory_id_edit_model['osm_path']}")
+        self.log(f"Output OSM: {output_osm}")
+
+        self.set_ui_busy(True)
+        self.current_worker = RegulatoryExportWorker(
+            input_osm=self.current_regulatory_id_edit_model["osm_path"],
+            output_osm=output_osm,
+            regulatory_entries=copy.deepcopy(self.current_regulatory_id_entries),
+        )
+        self.current_worker.finished_success.connect(self.on_regulatory_export_success)
+        self.current_worker.finished_error.connect(self.on_regulatory_export_error)
+        self.current_worker.start()
+
+    def on_regulatory_export_success(self, result):
+        self.set_ui_busy(False)
+        self.current_worker = None
+        self.current_operation = None
+
+        self.log("Regulatory ID export completed successfully.")
+        self.log(f"Output file: {result['output_osm']}")
+        self.log(f"Changed IDs: {result['changed_counts']}")
+        self.log("-" * 70)
+        QMessageBox.information(
+            self,
+            "Success",
+            "Edited regulatory IDs were exported successfully.",
+        )
+
+    def on_regulatory_export_error(self, error_text):
+        self.set_ui_busy(False)
+        self.current_worker = None
+        self.current_operation = None
+
+        self.log("Regulatory ID export failed.")
+        self.log(error_text)
+        self.log("-" * 70)
+        self.ros_node.get_logger().error(error_text)
+        QMessageBox.critical(
+            self,
+            "Export Failed",
+            "An error occurred while exporting regulatory ID changes.\n\nCheck the log for details.",
+        )
 
     def populate_autoware_issues(self, autoware_validation):
         self.autoware_issue_list.clear()
